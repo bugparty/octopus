@@ -22,6 +22,7 @@ export enum GroupMode {
     Random = 2,
     Failover = 3,
     Weighted = 4,
+    Smart = 5,
 }
 
 /**
@@ -207,4 +208,3 @@ export function useDeleteGroup() {
 //         },
 //     });
 // }
-

@@ -410,7 +410,8 @@
             "roundRobin": "Round Robin",
             "random": "Random",
             "failover": "Failover",
-            "weighted": "Weighted"
+            "weighted": "Weighted",
+            "smart": "Smart"
         },
         "empty": "No groups yet, click the button above to create one"
     },
