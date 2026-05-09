@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"fmt"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -36,8 +37,9 @@ func fixStatsHourlyCompositePK(db *gorm.DB) error {
 }
 
 func fixStatsHourlyCompositePKSQLite(db *gorm.DB) error {
-	// 检查表是否存在
-	if !db.Migrator().HasTable("stats_hourlies") {
+	hasCurrentTable := db.Migrator().HasTable("stats_hourlies")
+	hasOldTable := db.Migrator().HasTable("stats_hourlies_old")
+	if !hasCurrentTable && !hasOldTable {
 		return nil
 	}
 
@@ -46,10 +48,18 @@ func fixStatsHourlyCompositePKSQLite(db *gorm.DB) error {
 	db.Raw("SELECT COUNT(*) FROM pragma_index_list('stats_hourlies') WHERE name LIKE '%date%' OR name LIKE '%hour%'").Scan(&indexCount)
 
 	// SQLite 不支持 ALTER TABLE DROP PRIMARY KEY，需要重建表
-	// 1. 重命名旧表
-	if err := db.Exec("ALTER TABLE stats_hourlies RENAME TO stats_hourlies_old").Error; err != nil {
-		// 如果旧表不存在，说明已经迁移过
-		return nil
+	// 1. 准备旧表。若上一次迁移失败，可能同时存在 stats_hourlies 和 stats_hourlies_old。
+	if hasOldTable {
+		if hasCurrentTable {
+			if err := db.Exec("DROP TABLE stats_hourlies").Error; err != nil {
+				return fmt.Errorf("failed to drop incomplete stats_hourlies table: %w", err)
+			}
+		}
+	} else {
+		if err := db.Exec("ALTER TABLE stats_hourlies RENAME TO stats_hourlies_old").Error; err != nil {
+			// 如果旧表不存在，说明已经迁移过
+			return nil
+		}
 	}
 
 	// 2. 创建新表（复合主键）
@@ -70,14 +80,40 @@ func fixStatsHourlyCompositePKSQLite(db *gorm.DB) error {
 	}
 
 	// 3. 迁移数据（旧表可能没有 date 列，需要处理）
-	hasDateColumn := false
-	var colName string
-	db.Raw("SELECT name FROM pragma_table_info('stats_hourlies_old') WHERE name = 'date' LIMIT 1").Scan(&colName)
-	hasDateColumn = colName == "date"
+	hasColumn := func(column string) bool {
+		var colName string
+		db.Raw("SELECT name FROM pragma_table_info('stats_hourlies_old') WHERE name = ? LIMIT 1", column).Scan(&colName)
+		return colName == column
+	}
+	hasDateColumn := hasColumn("date")
 
 	if hasDateColumn {
-		if err := db.Exec(`INSERT OR IGNORE INTO stats_hourlies (date, hour, input_token, output_token, input_cost, output_cost, wait_time, output_time, request_success, request_failed)
-			SELECT date, hour, input_token, output_token, input_cost, output_cost, wait_time, output_time, request_success, request_failed FROM stats_hourlies_old`).Error; err != nil {
+		metricColumns := []string{
+			"input_token",
+			"output_token",
+			"input_cost",
+			"output_cost",
+			"wait_time",
+			"output_time",
+			"request_success",
+			"request_failed",
+		}
+		selectColumns := make([]string, 0, len(metricColumns)+2)
+		selectColumns = append(selectColumns, "date", "hour")
+		for _, column := range metricColumns {
+			if hasColumn(column) {
+				selectColumns = append(selectColumns, column)
+			} else {
+				selectColumns = append(selectColumns, fmt.Sprintf("0 AS %s", column))
+			}
+		}
+
+		query := fmt.Sprintf(
+			"INSERT OR IGNORE INTO stats_hourlies (date, hour, %s) SELECT %s FROM stats_hourlies_old",
+			strings.Join(metricColumns, ", "),
+			strings.Join(selectColumns, ", "),
+		)
+		if err := db.Exec(query).Error; err != nil {
 			return fmt.Errorf("failed to migrate stats_hourlies data: %w", err)
 		}
 	} else {
