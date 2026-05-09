@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/bestruirui/octopus/internal/db"
+	"github.com/bestruirui/octopus/internal/db/migrate"
 	"github.com/bestruirui/octopus/internal/model"
 	"github.com/bestruirui/octopus/internal/utils/cache"
 	"github.com/bestruirui/octopus/internal/utils/log"
@@ -21,8 +23,16 @@ var statsDailyCacheLock sync.RWMutex
 var statsTotalCache model.StatsTotal
 var statsTotalCacheLock sync.RWMutex
 
-var statsHourlyCache [24]model.StatsHourly
-var statsHourlyCacheLock sync.RWMutex
+// hourlyKey 按 (date, hour) 唯一标识一条小时统计，
+// 跨天后不同日期的同一小时槽不会互相覆盖。
+type hourlyKey struct {
+	Date string
+	Hour int
+}
+
+var statsHourlyCache = cache.New[hourlyKey, model.StatsHourly](96)
+var statsHourlyCacheNeedUpdate = make(map[hourlyKey]struct{})
+var statsHourlyCacheNeedUpdateLock sync.Mutex
 
 var statsChannelCache = cache.New[int, model.StatsChannel](16)
 var statsChannelCacheNeedUpdate = make(map[int]struct{})
@@ -44,14 +54,31 @@ type apiKeyDailyKey struct {
 	APIKeyID uint
 	Date     string
 }
+
 var statsAPIKeyDailyCache = cache.New[apiKeyDailyKey, model.StatsAPIKeyDaily](64)
 var statsAPIKeyDailyCacheLock sync.Mutex
 var statsAPIKeyDailyCacheNeedUpdate = make(map[apiKeyDailyKey]struct{})
 var statsAPIKeyDailyCacheNeedUpdateLock sync.Mutex
 
+// StatsAPIKeyHourly: 按 API Key + 日期 + 小时维度的统计
+type apiKeyHourlyKey struct {
+	APIKeyID uint
+	Date     string
+	Hour     int
+}
+
+var statsAPIKeyHourlyCache = cache.New[apiKeyHourlyKey, model.StatsAPIKeyHourly](128)
+var statsAPIKeyHourlyCacheLock sync.Mutex
+var statsAPIKeyHourlyCacheNeedUpdate = make(map[apiKeyHourlyKey]struct{})
+var statsAPIKeyHourlyCacheNeedUpdateLock sync.Mutex
+
+// statsEnsureOnce 确保 EnsureStatsCompositePK 在第一次 StatsSaveDBTask 时执行
+var statsEnsureOnce sync.Once
+
 func StatsSaveDBTask() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+
 	log.Debugf("stats save db task started")
 	startTime := time.Now()
 	defer func() {
@@ -65,7 +92,19 @@ func StatsSaveDBTask() {
 	}
 }
 
+func ensureStatsPersistenceSchema() {
+	statsEnsureOnce.Do(func() {
+		migrate.EnsureStatsModelSchema(db.GetDB())
+		migrate.EnsureStatsCompositePK(db.GetDB())
+	})
+}
+
+// StatsSaveDB 将所有内存统计快照写入数据库。
+// StatsTotal/StatsDaily/StatsChannel/StatsModel/StatsAPIKey 无条件全量写入，
+// 确保重启后数据不丢失；Hourly/APIKeyDaily/APIKeyHourly 使用 dirty set 按需写入。
 func StatsSaveDB(ctx context.Context) error {
+	ensureStatsPersistenceSchema()
+	// 1. 采集快照（在锁内拷贝，锁外构造写入列表）
 	statsTotalCacheLock.RLock()
 	totalSnap := statsTotalCache
 	statsTotalCacheLock.RUnlock()
@@ -77,31 +116,39 @@ func StatsSaveDB(ctx context.Context) error {
 	dailySnap := statsDailyCache
 	statsDailyCacheLock.RUnlock()
 
-	statsHourlyCacheLock.RLock()
-	hourlyAll := statsHourlyCache
-	statsHourlyCacheLock.RUnlock()
-
-	// 收集需要持久化的 key，但不立即清空 dirty set
-	statsChannelCacheNeedUpdateLock.Lock()
-	channelIDs := make([]int, 0, len(statsChannelCacheNeedUpdate))
-	for id := range statsChannelCacheNeedUpdate {
-		channelIDs = append(channelIDs, id)
+	// Channel/Model/APIKey: 无条件全量快照（累计总量，数据量小，防止丢失）
+	allChannels := statsChannelCache.GetAll()
+	channelSnaps := make([]model.StatsChannel, 0, len(allChannels))
+	for _, v := range allChannels {
+		channelSnaps = append(channelSnaps, v)
 	}
-	statsChannelCacheNeedUpdateLock.Unlock()
 
-	statsModelCacheNeedUpdateLock.Lock()
-	modelNames := make([]string, 0, len(statsModelCacheNeedUpdate))
-	for name := range statsModelCacheNeedUpdate {
-		modelNames = append(modelNames, name)
+	allModels := statsModelCache.GetAll()
+	modelSnaps := make([]model.StatsModel, 0, len(allModels))
+	for _, v := range allModels {
+		modelSnaps = append(modelSnaps, v)
 	}
-	statsModelCacheNeedUpdateLock.Unlock()
 
-	statsAPIKeyCacheNeedUpdateLock.Lock()
-	apiKeyIDs := make([]int, 0, len(statsAPIKeyCacheNeedUpdate))
-	for id := range statsAPIKeyCacheNeedUpdate {
-		apiKeyIDs = append(apiKeyIDs, id)
+	allAPIKeys := statsAPIKeyCache.GetAll()
+	apiKeySnaps := make([]model.StatsAPIKey, 0, len(allAPIKeys))
+	for _, v := range allAPIKeys {
+		apiKeySnaps = append(apiKeySnaps, v)
 	}
-	statsAPIKeyCacheNeedUpdateLock.Unlock()
+
+	// hourly: 收集所有 dirty key 对应的快照
+	statsHourlyCacheNeedUpdateLock.Lock()
+	hourlyDirtyKeys := make([]hourlyKey, 0, len(statsHourlyCacheNeedUpdate))
+	for k := range statsHourlyCacheNeedUpdate {
+		hourlyDirtyKeys = append(hourlyDirtyKeys, k)
+	}
+	statsHourlyCacheNeedUpdateLock.Unlock()
+
+	hourlySnaps := make([]model.StatsHourly, 0, len(hourlyDirtyKeys))
+	for _, k := range hourlyDirtyKeys {
+		if h, ok := statsHourlyCache.Get(k); ok {
+			hourlySnaps = append(hourlySnaps, h)
+		}
+	}
 
 	statsAPIKeyDailyCacheNeedUpdateLock.Lock()
 	apiKeyDailyKeys := make([]apiKeyDailyKey, 0, len(statsAPIKeyDailyCacheNeedUpdate))
@@ -110,190 +157,170 @@ func StatsSaveDB(ctx context.Context) error {
 	}
 	statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
 
-	err := persistStatsSnapshots(ctx, totalSnap, dailySnap, hourlyAll, channelIDs, modelNames, apiKeyIDs, apiKeyDailyKeys)
+	statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+	apiKeyHourlyKeys := make([]apiKeyHourlyKey, 0, len(statsAPIKeyHourlyCacheNeedUpdate))
+	for k := range statsAPIKeyHourlyCacheNeedUpdate {
+		apiKeyHourlyKeys = append(apiKeyHourlyKeys, k)
+	}
+	statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
+
+	err := persistStatsSnapshots(ctx, totalSnap, dailySnap, hourlySnaps, channelSnaps, modelSnaps, apiKeySnaps, apiKeyDailyKeys, apiKeyHourlyKeys)
 
 	// 仅在持久化成功后清空 dirty set
 	if err == nil {
-		statsChannelCacheNeedUpdateLock.Lock()
-		for _, id := range channelIDs {
-			delete(statsChannelCacheNeedUpdate, id)
+		statsHourlyCacheNeedUpdateLock.Lock()
+		for _, k := range hourlyDirtyKeys {
+			delete(statsHourlyCacheNeedUpdate, k)
 		}
-		statsChannelCacheNeedUpdateLock.Unlock()
-
-		statsModelCacheNeedUpdateLock.Lock()
-		for _, name := range modelNames {
-			delete(statsModelCacheNeedUpdate, name)
-		}
-		statsModelCacheNeedUpdateLock.Unlock()
-
-		statsAPIKeyCacheNeedUpdateLock.Lock()
-		for _, id := range apiKeyIDs {
-			delete(statsAPIKeyCacheNeedUpdate, id)
-		}
-		statsAPIKeyCacheNeedUpdateLock.Unlock()
+		statsHourlyCacheNeedUpdateLock.Unlock()
 
 		statsAPIKeyDailyCacheNeedUpdateLock.Lock()
 		for _, k := range apiKeyDailyKeys {
 			delete(statsAPIKeyDailyCacheNeedUpdate, k)
 		}
 		statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
+
+		statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+		for _, k := range apiKeyHourlyKeys {
+			delete(statsAPIKeyHourlyCacheNeedUpdate, k)
+		}
+		statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
 	}
 
 	return err
 }
 
+// persistStatsSnapshots 在单个事务内写入所有统计快照。
+// 所有数据在进入事务前已构造完毕，事务只负责写入。
 func persistStatsSnapshots(
 	ctx context.Context,
 	totalSnap model.StatsTotal,
 	dailySnap model.StatsDaily,
-	hourlyAll [24]model.StatsHourly,
-	channelIDs []int,
-	modelNames []string,
-	apiKeyIDs []int,
+	hourlySnaps []model.StatsHourly,
+	channelSnaps []model.StatsChannel,
+	modelSnaps []model.StatsModel,
+	apiKeySnaps []model.StatsAPIKey,
 	apiKeyDailyKeys []apiKeyDailyKey,
+	apiKeyHourlyKeys []apiKeyHourlyKey,
 ) error {
-	dbConn := db.GetDB().WithContext(ctx)
-
-	if result := dbConn.Save(&totalSnap); result.Error != nil {
-		return result.Error
-	}
-	if result := dbConn.Save(&dailySnap); result.Error != nil {
-		return result.Error
-	}
-
-	todayDate := time.Now().Format("20060102")
-	hourlyStats := make([]model.StatsHourly, 0, 24)
-	for hour := 0; hour < 24; hour++ {
-		if hourlyAll[hour].Date == todayDate {
-			hourlyStats = append(hourlyStats, hourlyAll[hour])
+	return db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Total: upsert，使用 DoUpdates 明确指定更新列，避免零值覆盖
+		if result := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"input_token", "output_token", "input_cost", "output_cost",
+				"wait_time", "output_time", "request_success", "request_failed",
+			}),
+		}).Create(&totalSnap); result.Error != nil {
+			return fmt.Errorf("stats_total: %w", result.Error)
 		}
-	}
-	if len(hourlyStats) > 0 {
-		if result := dbConn.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "date"}, {Name: "hour"}},
-			UpdateAll: true,
-		}).Create(&hourlyStats); result.Error != nil {
-			return result.Error
+		// Daily: upsert，使用 DoUpdates 明确指定更新列，避免零值覆盖
+		if result := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "date"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"input_token", "output_token", "input_cost", "output_cost",
+				"wait_time", "output_time", "request_success", "request_failed",
+			}),
+		}).Create(&dailySnap); result.Error != nil {
+			return fmt.Errorf("stats_daily: %w", result.Error)
 		}
-	}
 
-	for _, id := range channelIDs {
-		ch, ok := statsChannelCache.Get(id)
-		if !ok {
-			continue
+		// 写入所有 dirty hourly
+		if len(hourlySnaps) > 0 {
+			if result := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "date"}, {Name: "hour"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"input_token", "output_token", "input_cost", "output_cost",
+					"wait_time", "output_time", "request_success", "request_failed",
+				}),
+			}).Create(&hourlySnaps); result.Error != nil {
+				return fmt.Errorf("stats_hourlies: %w", result.Error)
+			}
 		}
-		if result := dbConn.Save(&ch); result.Error != nil {
-			return result.Error
+
+		// Channel: 无条件全量 upsert（累计总量，防止丢失）
+		if len(channelSnaps) > 0 {
+			if result := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "channel_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"input_token", "output_token", "input_cost", "output_cost",
+					"wait_time", "output_time", "request_success", "request_failed",
+				}),
+			}).Create(&channelSnaps); result.Error != nil {
+				return fmt.Errorf("stats_channels: %w", result.Error)
+			}
 		}
-	}
 
-	for _, name := range modelNames {
-		m, ok := statsModelCache.Get(name)
-		if !ok {
-			continue
+		// Model: 无条件全量 upsert（累计总量，防止丢失）
+		if len(modelSnaps) > 0 {
+			if result := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "name"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"input_token", "output_token", "input_cost", "output_cost",
+					"wait_time", "output_time", "request_success", "request_failed",
+				}),
+			}).Create(&modelSnaps); result.Error != nil {
+				return fmt.Errorf("stats_models: %w", result.Error)
+			}
 		}
-		if result := dbConn.Save(&m); result.Error != nil {
-			return result.Error
+
+		// APIKey: 无条件全量 upsert（累计总量，防止丢失）
+		if len(apiKeySnaps) > 0 {
+			if result := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "api_key_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"input_token", "output_token", "input_cost", "output_cost",
+					"wait_time", "output_time", "request_success", "request_failed",
+				}),
+			}).Create(&apiKeySnaps); result.Error != nil {
+				return fmt.Errorf("stats_api_keys: %w", result.Error)
+			}
 		}
-	}
 
-	for _, id := range apiKeyIDs {
-		ak, ok := statsAPIKeyCache.Get(id)
-		if !ok {
-			continue
+		// 批量收集 APIKeyDaily 统计
+		if len(apiKeyDailyKeys) > 0 {
+			var apiKeyDailies []model.StatsAPIKeyDaily
+			for _, k := range apiKeyDailyKeys {
+				if akd, ok := statsAPIKeyDailyCache.Get(k); ok {
+					apiKeyDailies = append(apiKeyDailies, akd)
+				}
+			}
+			if len(apiKeyDailies) > 0 {
+				if result := tx.Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "api_key_id"}, {Name: "date"}},
+					DoUpdates: clause.AssignmentColumns([]string{
+						"input_token", "output_token", "input_cost", "output_cost",
+						"wait_time", "output_time", "request_success", "request_failed",
+					}),
+				}).Create(&apiKeyDailies); result.Error != nil {
+					return fmt.Errorf("stats_api_key_dailies: %w", result.Error)
+				}
+			}
 		}
-		if result := dbConn.Save(&ak); result.Error != nil {
-			return result.Error
+
+		// 批量收集 APIKeyHourly 统计
+		if len(apiKeyHourlyKeys) > 0 {
+			var apiKeyHourlies []model.StatsAPIKeyHourly
+			for _, k := range apiKeyHourlyKeys {
+				if akh, ok := statsAPIKeyHourlyCache.Get(k); ok {
+					apiKeyHourlies = append(apiKeyHourlies, akh)
+				}
+			}
+			if len(apiKeyHourlies) > 0 {
+				if result := tx.Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "api_key_id"}, {Name: "date"}, {Name: "hour"}},
+					DoUpdates: clause.AssignmentColumns([]string{
+						"input_token", "output_token", "input_cost", "output_cost",
+						"wait_time", "output_time", "request_success", "request_failed",
+					}),
+				}).Create(&apiKeyHourlies); result.Error != nil {
+					return fmt.Errorf("stats_api_key_hourlies: %w", result.Error)
+				}
+			}
 		}
-	}
 
-	for _, k := range apiKeyDailyKeys {
-		akd, ok := statsAPIKeyDailyCache.Get(k)
-		if !ok {
-			continue
-		}
-		if result := dbConn.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "api_key_id"}, {Name: "date"}},
-			UpdateAll: true,
-		}).Create(&akd); result.Error != nil {
-			return result.Error
-		}
-	}
-
-	return nil
-}
-
-func statsSaveDBWithDailyOverride(ctx context.Context, dailyOverride model.StatsDaily) error {
-	statsTotalCacheLock.RLock()
-	totalSnap := statsTotalCache
-	statsTotalCacheLock.RUnlock()
-	if totalSnap.ID == 0 {
-		totalSnap.ID = 1
-	}
-
-	statsHourlyCacheLock.RLock()
-	hourlyAll := statsHourlyCache
-	statsHourlyCacheLock.RUnlock()
-
-	// 收集需要持久化的 key，但不立即清空 dirty set
-	statsChannelCacheNeedUpdateLock.Lock()
-	channelIDs := make([]int, 0, len(statsChannelCacheNeedUpdate))
-	for id := range statsChannelCacheNeedUpdate {
-		channelIDs = append(channelIDs, id)
-	}
-	statsChannelCacheNeedUpdateLock.Unlock()
-
-	statsModelCacheNeedUpdateLock.Lock()
-	modelNames := make([]string, 0, len(statsModelCacheNeedUpdate))
-	for name := range statsModelCacheNeedUpdate {
-		modelNames = append(modelNames, name)
-	}
-	statsModelCacheNeedUpdateLock.Unlock()
-
-	statsAPIKeyCacheNeedUpdateLock.Lock()
-	apiKeyIDs := make([]int, 0, len(statsAPIKeyCacheNeedUpdate))
-	for id := range statsAPIKeyCacheNeedUpdate {
-		apiKeyIDs = append(apiKeyIDs, id)
-	}
-	statsAPIKeyCacheNeedUpdateLock.Unlock()
-
-	statsAPIKeyDailyCacheNeedUpdateLock.Lock()
-	apiKeyDailyKeys := make([]apiKeyDailyKey, 0, len(statsAPIKeyDailyCacheNeedUpdate))
-	for k := range statsAPIKeyDailyCacheNeedUpdate {
-		apiKeyDailyKeys = append(apiKeyDailyKeys, k)
-	}
-	statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
-
-	err := persistStatsSnapshots(ctx, totalSnap, dailyOverride, hourlyAll, channelIDs, modelNames, apiKeyIDs, apiKeyDailyKeys)
-
-	// 仅在持久化成功后清空 dirty set
-	if err == nil {
-		statsChannelCacheNeedUpdateLock.Lock()
-		for _, id := range channelIDs {
-			delete(statsChannelCacheNeedUpdate, id)
-		}
-		statsChannelCacheNeedUpdateLock.Unlock()
-
-		statsModelCacheNeedUpdateLock.Lock()
-		for _, name := range modelNames {
-			delete(statsModelCacheNeedUpdate, name)
-		}
-		statsModelCacheNeedUpdateLock.Unlock()
-
-		statsAPIKeyCacheNeedUpdateLock.Lock()
-		for _, id := range apiKeyIDs {
-			delete(statsAPIKeyCacheNeedUpdate, id)
-		}
-		statsAPIKeyCacheNeedUpdateLock.Unlock()
-
-		statsAPIKeyDailyCacheNeedUpdateLock.Lock()
-		for _, k := range apiKeyDailyKeys {
-			delete(statsAPIKeyDailyCacheNeedUpdate, k)
-		}
-		statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
-	}
-
-	return err
+		return nil
+	})
 }
 
 func StatsDailyUpdate(ctx context.Context, metrics model.StatsMetrics) error {
@@ -306,12 +333,22 @@ func StatsDailyUpdate(ctx context.Context, metrics model.StatsMetrics) error {
 		return nil
 	}
 
+	// 日期变更：保存旧日数据，重置当天缓存
 	prevDaily := statsDailyCache
 	statsDailyCache = model.StatsDaily{Date: today}
 	statsDailyCache.StatsMetrics.Add(metrics)
 	statsDailyCacheLock.Unlock()
 
-	return statsSaveDBWithDailyOverride(ctx, prevDaily)
+	// 异步刷盘旧日数据（包括旧日的 hourly 和 APIKeyDaily）
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := statsSaveDBWithDailyOverride(bgCtx, prevDaily); err != nil {
+			log.Errorf("async save previous daily stats failed: %v", err)
+		}
+	}()
+
+	return nil
 }
 
 func StatsTotalUpdate(metrics model.StatsMetrics) error {
@@ -346,18 +383,21 @@ func StatsHourlyUpdate(metrics model.StatsMetrics) error {
 	now := time.Now()
 	nowHour := now.Hour()
 	todayDate := time.Now().Format("20060102")
+	key := hourlyKey{Date: todayDate, Hour: nowHour}
 
-	statsHourlyCacheLock.Lock()
-	defer statsHourlyCacheLock.Unlock()
-
-	if statsHourlyCache[nowHour].Date != todayDate {
-		statsHourlyCache[nowHour] = model.StatsHourly{
+	h, ok := statsHourlyCache.Get(key)
+	if !ok {
+		h = model.StatsHourly{
 			Hour: nowHour,
 			Date: todayDate,
 		}
 	}
+	h.StatsMetrics.Add(metrics)
+	statsHourlyCache.Set(key, h)
 
-	statsHourlyCache[nowHour].StatsMetrics.Add(metrics)
+	statsHourlyCacheNeedUpdateLock.Lock()
+	statsHourlyCacheNeedUpdate[key] = struct{}{}
+	statsHourlyCacheNeedUpdateLock.Unlock()
 	return nil
 }
 
@@ -425,7 +465,29 @@ func StatsAPIKeyDailyUpdate(apiKeyID uint, metrics model.StatsMetrics) {
 	statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
 }
 
-// StatsAPIKeyDailyGet 返回指定 API Key 的每日统计（最近 N 天），合并内存缓存中当天未刷盘的数据
+// StatsAPIKeyHourlyUpdate 更新指定 API Key 当前小时的统计
+func StatsAPIKeyHourlyUpdate(apiKeyID uint, metrics model.StatsMetrics) {
+	statsAPIKeyHourlyCacheLock.Lock()
+	defer statsAPIKeyHourlyCacheLock.Unlock()
+
+	now := time.Now()
+	todayDate := now.Format("20060102")
+	nowHour := now.Hour()
+	key := apiKeyHourlyKey{APIKeyID: apiKeyID, Date: todayDate, Hour: nowHour}
+
+	akh, ok := statsAPIKeyHourlyCache.Get(key)
+	if !ok {
+		akh = model.StatsAPIKeyHourly{APIKeyID: apiKeyID, Date: todayDate, Hour: nowHour}
+	}
+	akh.StatsMetrics.Add(metrics)
+	statsAPIKeyHourlyCache.Set(key, akh)
+
+	statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+	statsAPIKeyHourlyCacheNeedUpdate[key] = struct{}{}
+	statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
+}
+
+// StatsAPIKeyDailyGet 返回指定 API Key 的每日统计（最近 N 天），合并内存缓存中未刷盘的数据
 func StatsAPIKeyDailyGet(ctx context.Context, apiKeyID uint, days int) ([]model.StatsAPIKeyDaily, error) {
 	var result []model.StatsAPIKeyDaily
 	err := db.GetDB().WithContext(ctx).
@@ -436,29 +498,94 @@ func StatsAPIKeyDailyGet(ctx context.Context, apiKeyID uint, days int) ([]model.
 		return nil, err
 	}
 
-	// 合并内存缓存中当天未刷盘的数据
-	today := time.Now().Format("20060102")
-	todayKey := apiKeyDailyKey{APIKeyID: apiKeyID, Date: today}
+	// 合并内存缓存中所有未刷盘的该 API Key 数据
 	statsAPIKeyDailyCacheLock.Lock()
-	if cached, ok := statsAPIKeyDailyCache.Get(todayKey); ok {
-		statsAPIKeyDailyCacheLock.Unlock()
-		// 查找 result 中是否已有今天的记录
+	allCached := statsAPIKeyDailyCache.GetAll()
+	statsAPIKeyDailyCacheLock.Unlock()
+
+	for k, v := range allCached {
+		if k.APIKeyID != apiKeyID {
+			continue
+		}
 		found := false
 		for i := range result {
-			if result[i].Date == today {
-				result[i] = cached
+			if result[i].Date == k.Date {
+				result[i] = v
 				found = true
 				break
 			}
 		}
 		if !found {
-			result = append(result, cached)
+			result = append(result, v)
 		}
-	} else {
-		statsAPIKeyDailyCacheLock.Unlock()
 	}
 
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Date < result[j].Date
+	})
+
 	return result, nil
+}
+
+// StatsAPIKeyHourlyGet 返回指定 API Key 当天的小时统计，合并内存缓存中未刷盘的数据
+func StatsAPIKeyHourlyGet(ctx context.Context, apiKeyID uint) ([]model.StatsAPIKeyHourly, error) {
+	now := time.Now()
+	currentHour := now.Hour()
+	todayDate := now.Format("20060102")
+
+	var result []model.StatsAPIKeyHourly
+	err := db.GetDB().WithContext(ctx).
+		Where("api_key_id = ? AND date = ?", apiKeyID, todayDate).
+		Order("hour ASC").
+		Find(&result).Error
+	if err != nil {
+		return nil, err
+	}
+
+	// 合并内存缓存中所有未刷盘的该 API Key 当天数据
+	statsAPIKeyHourlyCacheLock.Lock()
+	allCached := statsAPIKeyHourlyCache.GetAll()
+	statsAPIKeyHourlyCacheLock.Unlock()
+
+	dbMap := make(map[int]int) // hour -> index in result
+	for i, r := range result {
+		dbMap[r.Hour] = i
+	}
+
+	for k, v := range allCached {
+		if k.APIKeyID != apiKeyID || k.Date != todayDate {
+			continue
+		}
+		if idx, ok := dbMap[k.Hour]; ok {
+			result[idx] = v
+		} else {
+			result = append(result, v)
+		}
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Hour < result[j].Hour
+	})
+
+	// 补齐 0..currentHour 的空槽
+	full := make([]model.StatsAPIKeyHourly, 0, currentHour+1)
+	resultMap := make(map[int]model.StatsAPIKeyHourly)
+	for _, r := range result {
+		resultMap[r.Hour] = r
+	}
+	for hour := 0; hour <= currentHour; hour++ {
+		if r, ok := resultMap[hour]; ok {
+			full = append(full, r)
+		} else {
+			full = append(full, model.StatsAPIKeyHourly{
+				APIKeyID: apiKeyID,
+				Date:     todayDate,
+				Hour:     hour,
+			})
+		}
+	}
+
+	return full, nil
 }
 
 func StatsChannelDel(id int) error {
@@ -520,32 +647,49 @@ func StatsAPIKeyGet(id int) model.StatsAPIKey {
 		statsAPIKeyCacheNeedUpdateLock.Lock()
 		statsAPIKeyCacheNeedUpdate[id] = struct{}{}
 		statsAPIKeyCacheNeedUpdateLock.Unlock()
-		return tmp
+		return stats
 	}
 	return stats
 }
 
+// StatsAPIKeyList 返回所有 API Key 的统计列表。
+// 先从数据库加载所有 API Key，再合并内存缓存中的统计数据。
 func StatsAPIKeyList() []model.StatsAPIKey {
-	apiKeys := make([]model.StatsAPIKey, 0, statsAPIKeyCache.Len())
+	// 从内存缓存获取已有统计
+	cachedMap := make(map[int]model.StatsAPIKey)
 	for _, v := range statsAPIKeyCache.GetAll() {
-		apiKeys = append(apiKeys, v)
+		cachedMap[v.APIKeyID] = v
 	}
-	return apiKeys
+
+	// 从数据库获取所有 API Key，确保没有遗漏
+	var allKeys []model.APIKey
+	db.GetDB().Find(&allKeys)
+
+	result := make([]model.StatsAPIKey, 0, len(allKeys))
+	for _, k := range allKeys {
+		if cached, ok := cachedMap[k.ID]; ok {
+			result = append(result, cached)
+		} else {
+			// 数据库中有但缓存中没有的 key，返回零值统计
+			result = append(result, model.StatsAPIKey{APIKeyID: k.ID})
+		}
+	}
+	return result
 }
 
+// StatsHourlyGet 返回当天 0..currentHour 的统计数据，
+// 从 hourly map cache 查询，不存在则返回零值。
 func StatsHourlyGet() []model.StatsHourly {
 	now := time.Now()
 	currentHour := now.Hour()
 	todayDate := time.Now().Format("20060102")
 
-	statsHourlyCacheLock.RLock()
-	defer statsHourlyCacheLock.RUnlock()
-
 	result := make([]model.StatsHourly, 0, currentHour+1)
 
 	for hour := 0; hour <= currentHour; hour++ {
-		if statsHourlyCache[hour].Date == todayDate {
-			result = append(result, statsHourlyCache[hour])
+		key := hourlyKey{Date: todayDate, Hour: hour}
+		if h, ok := statsHourlyCache.Get(key); ok {
+			result = append(result, h)
 		} else {
 			result = append(result, model.StatsHourly{
 				Hour: hour,
@@ -557,27 +701,140 @@ func StatsHourlyGet() []model.StatsHourly {
 	return result
 }
 
+// StatsGetDaily 返回所有历史 Daily 统计，并合并内存中当天未刷盘的数据。
 func StatsGetDaily(ctx context.Context) ([]model.StatsDaily, error) {
 	var statsDaily []model.StatsDaily
-	result := db.GetDB().WithContext(ctx).Find(&statsDaily)
+	result := db.GetDB().WithContext(ctx).Order("date ASC").Find(&statsDaily)
 	if result.Error != nil {
 		return nil, result.Error
 	}
+
+	// 合并内存缓存中当天未刷盘的数据
+	statsDailyCacheLock.RLock()
+	cachedDaily := statsDailyCache
+	statsDailyCacheLock.RUnlock()
+
+	if cachedDaily.Date != "" {
+		found := false
+		for i := range statsDaily {
+			if statsDaily[i].Date == cachedDaily.Date {
+				statsDaily[i] = cachedDaily
+				found = true
+				break
+			}
+		}
+		if !found {
+			statsDaily = append(statsDaily, cachedDaily)
+			sort.Slice(statsDaily, func(i, j int) bool {
+				return statsDaily[i].Date < statsDaily[j].Date
+			})
+		}
+	}
+
 	return statsDaily, nil
+}
+
+// statsSaveDBWithDailyOverride 与 StatsSaveDB 相同，但用 dailyOverride 替代当前 daily 快照。
+// 用于跨天时异步保存前一天的 daily 数据。
+func statsSaveDBWithDailyOverride(ctx context.Context, dailyOverride model.StatsDaily) error {
+	ensureStatsPersistenceSchema()
+
+	statsTotalCacheLock.RLock()
+	totalSnap := statsTotalCache
+	statsTotalCacheLock.RUnlock()
+	if totalSnap.ID == 0 {
+		totalSnap.ID = 1
+	}
+
+	// Channel/Model/APIKey: 无条件全量快照
+	allChannels := statsChannelCache.GetAll()
+	channelSnaps := make([]model.StatsChannel, 0, len(allChannels))
+	for _, v := range allChannels {
+		channelSnaps = append(channelSnaps, v)
+	}
+
+	allModels := statsModelCache.GetAll()
+	modelSnaps := make([]model.StatsModel, 0, len(allModels))
+	for _, v := range allModels {
+		modelSnaps = append(modelSnaps, v)
+	}
+
+	allAPIKeys := statsAPIKeyCache.GetAll()
+	apiKeySnaps := make([]model.StatsAPIKey, 0, len(allAPIKeys))
+	for _, v := range allAPIKeys {
+		apiKeySnaps = append(apiKeySnaps, v)
+	}
+
+	// hourly: 收集所有 dirty key 对应的快照
+	statsHourlyCacheNeedUpdateLock.Lock()
+	hourlyDirtyKeys := make([]hourlyKey, 0, len(statsHourlyCacheNeedUpdate))
+	for k := range statsHourlyCacheNeedUpdate {
+		hourlyDirtyKeys = append(hourlyDirtyKeys, k)
+	}
+	statsHourlyCacheNeedUpdateLock.Unlock()
+
+	hourlySnaps := make([]model.StatsHourly, 0, len(hourlyDirtyKeys))
+	for _, k := range hourlyDirtyKeys {
+		if h, ok := statsHourlyCache.Get(k); ok {
+			hourlySnaps = append(hourlySnaps, h)
+		}
+	}
+
+	statsAPIKeyDailyCacheNeedUpdateLock.Lock()
+	apiKeyDailyKeys := make([]apiKeyDailyKey, 0, len(statsAPIKeyDailyCacheNeedUpdate))
+	for k := range statsAPIKeyDailyCacheNeedUpdate {
+		apiKeyDailyKeys = append(apiKeyDailyKeys, k)
+	}
+	statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
+
+	statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+	apiKeyHourlyKeys := make([]apiKeyHourlyKey, 0, len(statsAPIKeyHourlyCacheNeedUpdate))
+	for k := range statsAPIKeyHourlyCacheNeedUpdate {
+		apiKeyHourlyKeys = append(apiKeyHourlyKeys, k)
+	}
+	statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
+
+	err := persistStatsSnapshots(ctx, totalSnap, dailyOverride, hourlySnaps, channelSnaps, modelSnaps, apiKeySnaps, apiKeyDailyKeys, apiKeyHourlyKeys)
+
+	// 仅在持久化成功后清空 dirty set
+	if err == nil {
+		statsHourlyCacheNeedUpdateLock.Lock()
+		for _, k := range hourlyDirtyKeys {
+			delete(statsHourlyCacheNeedUpdate, k)
+		}
+		statsHourlyCacheNeedUpdateLock.Unlock()
+
+		statsAPIKeyDailyCacheNeedUpdateLock.Lock()
+		for _, k := range apiKeyDailyKeys {
+			delete(statsAPIKeyDailyCacheNeedUpdate, k)
+		}
+		statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
+
+		statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+		for _, k := range apiKeyHourlyKeys {
+			delete(statsAPIKeyHourlyCacheNeedUpdate, k)
+		}
+		statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
+	}
+
+	return err
 }
 
 func statsRefreshCache(ctx context.Context) error {
 	dbConn := db.GetDB().WithContext(ctx)
 	today := time.Now().Format("20060102")
 
+	// Daily: 精确查当天，不再用 Last()
 	var loadedDaily model.StatsDaily
-	result := dbConn.Last(&loadedDaily)
+	result := dbConn.Where("date = ?", today).First(&loadedDaily)
 	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		return fmt.Errorf("failed to get daily stats: %v", result.Error)
 	}
-	if result.RowsAffected == 0 || loadedDaily.Date != today {
+	if errors.Is(result.Error, gorm.ErrRecordNotFound) {
 		loadedDaily = model.StatsDaily{Date: today}
 	}
+	log.Infof("stats refresh cache: today=%s, daily_found=%v, daily_success=%d, daily_input_token=%d",
+		today, result.RowsAffected > 0, loadedDaily.RequestSuccess, loadedDaily.InputToken)
 
 	var loadedTotal model.StatsTotal
 	result = dbConn.First(&loadedTotal)
@@ -596,8 +853,9 @@ func statsRefreshCache(ctx context.Context) error {
 		return fmt.Errorf("failed to get channels: %v", result.Error)
 	}
 
+	// Hourly: 加载最近 35 天的所有小时数据到内存缓存
 	var loadedHourly []model.StatsHourly
-	result = dbConn.Where("date = ?", today).Find(&loadedHourly)
+	result = dbConn.Where("date >= ?", time.Now().AddDate(0, 0, -35).Format("20060102")).Find(&loadedHourly)
 	if result.Error != nil {
 		return fmt.Errorf("failed to get hourly stats: %v", result.Error)
 	}
@@ -632,14 +890,15 @@ func statsRefreshCache(ctx context.Context) error {
 		statsAPIKeyCache.Set(v.APIKeyID, v)
 	}
 
-	statsHourlyCacheLock.Lock()
-	statsHourlyCache = [24]model.StatsHourly{}
+	// Hourly: 填充 map cache
+	statsHourlyCache.Clear()
+	statsHourlyCacheNeedUpdateLock.Lock()
+	statsHourlyCacheNeedUpdate = make(map[hourlyKey]struct{})
+	statsHourlyCacheNeedUpdateLock.Unlock()
 	for _, v := range loadedHourly {
-		if v.Hour >= 0 && v.Hour < 24 {
-			statsHourlyCache[v.Hour] = v
-		}
+		key := hourlyKey{Date: v.Date, Hour: v.Hour}
+		statsHourlyCache.Set(key, v)
 	}
-	statsHourlyCacheLock.Unlock()
 
 	var loadedModels []model.StatsModel
 	result = dbConn.Find(&loadedModels)
@@ -655,8 +914,9 @@ func statsRefreshCache(ctx context.Context) error {
 		statsModelCache.Set(v.Name, v)
 	}
 
+	// APIKeyDaily: 加载最近 35 天的数据
 	var loadedAPIKeyDailies []model.StatsAPIKeyDaily
-	result = dbConn.Where("date = ?", today).Find(&loadedAPIKeyDailies)
+	result = dbConn.Where("date >= ?", time.Now().AddDate(0, 0, -35).Format("20060102")).Find(&loadedAPIKeyDailies)
 	if result.Error != nil {
 		return fmt.Errorf("failed to get api key daily stats: %v", result.Error)
 	}
@@ -671,6 +931,24 @@ func statsRefreshCache(ctx context.Context) error {
 	statsAPIKeyDailyCacheNeedUpdateLock.Lock()
 	statsAPIKeyDailyCacheNeedUpdate = make(map[apiKeyDailyKey]struct{})
 	statsAPIKeyDailyCacheNeedUpdateLock.Unlock()
+
+	// APIKeyHourly: 加载最近 2 天的数据（当天 + 昨天防止跨天丢失）
+	var loadedAPIKeyHourlies []model.StatsAPIKeyHourly
+	result = dbConn.Where("date >= ?", time.Now().AddDate(0, 0, -2).Format("20060102")).Find(&loadedAPIKeyHourlies)
+	if result.Error != nil {
+		return fmt.Errorf("failed to get api key hourly stats: %v", result.Error)
+	}
+
+	statsAPIKeyHourlyCacheLock.Lock()
+	statsAPIKeyHourlyCache.Clear()
+	for _, v := range loadedAPIKeyHourlies {
+		statsAPIKeyHourlyCache.Set(apiKeyHourlyKey{APIKeyID: v.APIKeyID, Date: v.Date, Hour: v.Hour}, v)
+	}
+	statsAPIKeyHourlyCacheLock.Unlock()
+
+	statsAPIKeyHourlyCacheNeedUpdateLock.Lock()
+	statsAPIKeyHourlyCacheNeedUpdate = make(map[apiKeyHourlyKey]struct{})
+	statsAPIKeyHourlyCacheNeedUpdateLock.Unlock()
 
 	return nil
 }

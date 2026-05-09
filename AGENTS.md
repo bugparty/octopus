@@ -1,93 +1,107 @@
-# AGENTS.md
+# Repository Guidelines
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+## Project Structure & Module Organization
 
-## Project Overview
+```
+octopus/
+├── main.go                    # Entry point
+├── internal/
+│   ├── relay/                 # Core relay: request parsing, balancing, SSE streaming
+│   │   └── balancer/          # Load balancing (round-robin/random/failover/weighted), circuit breaker, session affinity
+│   ├── transformer/           # Protocol translation (inbound/outbound adapter pattern)
+│   │   ├── inbound/           # Client formats → canonical InternalLLMRequest (openai, anthropic)
+│   │   ├── outbound/          # Canonical → upstream formats (openai, authropic, gemini, volcengine, codex)
+│   │   └── model/             # Shared canonical models
+│   ├── server/                # HTTP server (Gin), handlers, middleware, router
+│   ├── model/                 # GORM models
+│   ├── op/                    # CRUD operations on models
+│   ├── conf/                  # Viper config (data/config.json + OCTOPUS_ env overrides)
+│   ├── db/migrate/            # Versioned DB migrations with AutoMigrate hooks
+│   ├── task/                  # Background task scheduler (model sync, stats flush, log cleanup)
+│   ├── provider/              # Provider registration and auth
+│   ├── price/                 # Price presets (auto-generated Go from JSON)
+│   └── usagecard/             # Usage card generation
+├── web/                       # Frontend: Next.js 16 (static export), React 19, shadcn/ui, Tailwind v4, zustand
+│   └── src/                   # Path alias: @/* → ./src/*
+├── static/                    # Frontend build output (Go embed via //go:embed)
+├── scripts/build.sh           # Release build script (frontend → embed → Go binary)
+└── data/                      # Runtime data (config.json, SQLite DB)
+```
 
-Octopus is an LLM API aggregation and load balancing service. It accepts requests in OpenAI Chat/Responses/Embeddings, Anthropic Messages, and Gemini API formats, then routes them to upstream LLM providers with protocol conversion, load balancing (round-robin/random/failover/weighted), circuit breaking, and session affinity.
-
-- **Backend**: Go 1.24, Gin HTTP framework, GORM ORM (SQLite/MySQL/PostgreSQL)
-- **Frontend**: Next.js 16 (static export), React 19, shadcn/ui, Tailwind CSS v4, zustand
-- **License**: AGPL-3.0
-
-## Build & Development Commands
-
-### Backend
+## Build, Test, and Development Commands
 
 ```bash
-# Run in development
-go run main.go start
+# Backend
+go run main.go start                          # Run in dev mode
+OCTOPUS_DEBUG=true go run main.go start       # Debug mode (verbose Gin + GORM logging)
+CGO_ENABLED=0 go build -o octopus -ldflags="-s -w" -tags=jsoniter .  # Production build
+go test ./internal/transformer/model/...      # Run existing tests
+go test ./internal/relay/...                  # Relay tests (client_detect, inbound_reset, stats_count)
 
-# Debug mode (verbose Gin + GORM logging)
-OCTOPUS_DEBUG=true go run main.go start
+# Frontend
+cd web && pnpm install                        # Install dependencies
+cd web && pnpm run dev                        # Dev server (localhost:3000)
+cd web && NEXT_PUBLIC_API_BASE_URL="http://127.0.0.1:8080" pnpm run dev  # With backend
+cd web && pnpm run build                      # Static export → web/out/
+cd web && pnpm run lint                       # ESLint
 
-# Build binary (CGO-free, uses jsoniter for faster JSON)
-CGO_ENABLED=0 go build -o octopus -ldflags="-s -w" -tags=jsoniter .
-
-# Run the one existing test
-go test ./internal/transformer/model/...
+# Full Release
+bash scripts/build.sh build <os> <arch>       # Single platform (e.g. linux arm64)
+bash scripts/build.sh release                 # All platforms + Docker images
 ```
 
-### Frontend (web/)
+## Coding Style & Naming Conventions
+
+- **Go**: Follow standard Go conventions. Use `jsoniter` build tag for JSON serialization. Comments primarily in Chinese (中文).
+- **Frontend**: TypeScript strict mode, React 19, shadcn/ui components, Tailwind CSS v4. Path alias `@/*` → `./src/*`.
+- **Adapters**: Registered in factory maps via `init()` functions, looked up by type string.
+- **Routes**: Declarative registration via `router.NewGroupRouter()` and `router.NewRoute()` in `init()` functions.
+- **Config**: Environment variable overrides use `OCTOPUS_` prefix. Build-time vars via ldflags: `conf.Version`, `conf.Commit`, `conf.BuildTime`.
+- **Important**: The outbound Anthropic adapter directory is `authropic` (typo) — do not rename without updating all references.
+
+## Testing Guidelines
+
+- Go tests use standard `testing` package. Run with `go test ./<path>/...`.
+- Key test files: `internal/relay/client_detect_test.go`, `internal/relay/inbound_reset_test.go`, `internal/relay/stats_count_test.go`, `internal/transformer/model/`.
+- Frontend: ESLint via `pnpm run lint`. No unit test framework currently configured.
+
+## Commit & Pull Request Guidelines
+
+- **One topic per PR** — single feature or single bug fix only. Split multiple topics into separate PRs.
+- **Commit messages**: Use conventional prefixes — `fix:`, `feat:`, `chore:` followed by a concise description (often in Chinese).
+- **AI-assisted code**: Allowed but must be human-reviewed before submission.
+- **Pre-submission checklist**: PR contains only one change topic; AI-generated content has been reviewed.
+
+## Release & Tag 发布流程
+
+### CI 流水线行为（`.github/workflows/release.yaml`）
+
+| 触发条件 | Docker 镜像 | GitHub Release |
+|----------|-------------|----------------|
+| push `dev` | `dev`, `<short_sha>` | **不创建** |
+| push tag `v*` | `latest`, `<tag>`, `<short_sha>` | **创建**（tag_name = tag 名） |
+
+**关键**：CI 由 **tag push** 触发完整发布，一条流水线内按顺序执行：changelog → 合并 dev→master → 构建 → 上传 Release → Docker latest。push dev 只出 Docker dev 镜像。版本号直接取 `GITHUB_REF_NAME`（即 tag 名）。
+
+### 发布步骤（只需两步）
 
 ```bash
-cd web
-pnpm install
-pnpm run dev                                          # Dev server on localhost:3000
-NEXT_PUBLIC_API_BASE_URL="http://127.0.0.1:8080" pnpm run dev  # With backend
-pnpm run build                                        # Static export to web/out/
-pnpm run lint                                         # ESLint
+# 1. 查看最新 tag，确定新版本号（当前最新 +1，绝不重复）
+git tag --sort=-v:refname | head -5
+
+# 2. 打 tag 并推送（CI 自动完成全部发布流程）
+git tag v1.x.x && git push origin v1.x.x
 ```
 
-### Full Release Build
+CI 自动执行：生成 changelog → 合并 dev→master → 构建 8 平台产物 → 上传 GitHub Release → 推 Docker latest 镜像。
 
-```bash
-bash scripts/build.sh build <os> <arch>   # e.g. linux arm64
-bash scripts/build.sh release              # All platforms + Docker images
-```
+### 禁止事项
 
-The build script: builds frontend → copies `web/out/` to `static/out/` (Go embed) → updates price presets → compiles Go binary with version ldflags.
+- **禁止重复打已有 tag**：`git tag` 前必须 `git tag --sort=-v:refname | head -5` 确认版本号
+- **禁止 `gh release create`**：会跟 CI 冲突产生 Draft
+- **禁止 `git tag -d` + 重建同名 tag**：已推送的 tag 不可变，只能打新版本号
+- **禁止手动 push master**：CI changelog job 自动合并 dev→master，不需要手动操作
 
-## Architecture
+## Architecture Overview
 
-### Request Flow
-
-```
-Client → Gin Router → Relay Handler → Inbound Transformer → Balancer → Outbound Transformer → Upstream Provider
-                                                                                                    ↓
-Client ← Inbound Transformer ← InternalLLMResponse ← Outbound Transformer ← HTTP Response ←────────┘
-```
-
-### Key Packages
-
-- **`internal/relay/`** — Core relay logic: request parsing, balancing, forwarding, SSE streaming
-- **`internal/transformer/`** — Protocol translation layer with inbound/outbound adapter pattern
-  - `inbound/` — Client-facing formats → canonical `InternalLLMRequest` (openai, anthropic adapters)
-  - `outbound/` — Canonical format → upstream provider formats (openai, authropic, gemini, volcengine)
-  - Adapters are registered in factory maps via `init()` and looked up by type string
-- **`internal/relay/balancer/`** — Load balancing strategies, circuit breaker (exponential backoff), session affinity (sticky routing per API key)
-- **`internal/server/router/`** — Declarative route registration via `init()` functions using `router.NewGroupRouter()` and `router.NewRoute()`
-- **`internal/task/`** — Generic background task scheduler for periodic jobs (model sync, stats flush, log cleanup, price updates)
-- **`internal/model/`** + **`internal/op/`** — GORM models and CRUD operations
-- **`internal/conf/`** — Viper-based config from `data/config.json` with `OCTOPUS_` env var overrides
-- **`internal/db/migrate/`** — Versioned migration system with before/after AutoMigrate hooks
-- **`static/`** — Frontend build output embedded into Go binary via `//go:embed`
-
-### Configuration
-
-- Config file: `data/config.json` (auto-generated on first run)
-- Environment variable overrides use `OCTOPUS_` prefix (e.g., `OCTOPUS_SERVER_PORT`, `OCTOPUS_DATABASE_TYPE`)
-- Build-time variables injected via ldflags: `conf.Version`, `conf.Commit`, `conf.BuildTime`
-
-## Contribution Rules
-
-- One topic per PR (single feature or single bug fix)
-- AI-assisted code is allowed but must be human-reviewed before submission
-
-## Notable Details
-
-- The outbound Anthropic adapter directory is named `authropic` (typo) — do not rename without updating all references
-- Frontend uses `output: "export"` (pure static HTML, no SSR) with `reactCompiler: true`
-- Frontend path alias: `@/*` → `./src/*`
-- Builds use `CGO_ENABLED=0` and `-tags=jsoniter` for pure-Go builds with faster JSON serialization
-- Comments and documentation are primarily in Chinese (中文)
+Request flow: `Client → Gin Router → Relay Handler → Inbound Transformer → Balancer → Outbound Transformer → Upstream Provider` (response follows the reverse path). The transformer layer uses an adapter pattern with inbound (client format → canonical) and outbound (canonical → provider format) converters. The balancer supports round-robin, random, failover, and weighted strategies with circuit breaking and session affinity.

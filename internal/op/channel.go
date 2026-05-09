@@ -13,6 +13,7 @@ import (
 	"github.com/bestruirui/octopus/internal/utils/cache"
 	"github.com/bestruirui/octopus/internal/utils/log"
 	"github.com/bestruirui/octopus/internal/utils/xstrings"
+	"gorm.io/gorm"
 )
 
 var channelCache = cache.New[int, model.Channel](16)
@@ -156,31 +157,41 @@ func ChannelKeySaveDB(ctx context.Context) error {
 		return nil
 	}
 
-	dbConn := db.GetDB().WithContext(ctx)
-	var firstErr error
+	// 收集所有需要更新的 Key
+	var keys []model.ChannelKey
 	for _, id := range keyIDs {
-		k, ok := channelKeyCache.Get(id)
-		if !ok {
-			continue
+		if k, ok := channelKeyCache.Get(id); ok {
+			keys = append(keys, k)
 		}
-		if err := dbConn.Save(&k).Error; err != nil {
-			if firstErr == nil {
-				firstErr = err
+	}
+
+	if len(keys) == 0 {
+		return nil
+	}
+
+	// 使用事务批量写入，减少磁盘 fsync 次数
+	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for i := range keys {
+			if err := tx.Save(&keys[i]).Error; err != nil {
+				return err
 			}
-			log.Errorf("failed to save channel key %d: %v", id, err)
 		}
+		return nil
+	})
+
+	if err != nil {
+		log.Errorf("failed to batch save channel keys: %v", err)
+		return err
 	}
 
-	// 仅在无错误时清空 dirty set，确保失败时下次重试
-	if firstErr == nil {
-		channelKeyCacheNeedUpdateLock.Lock()
-		for _, id := range keyIDs {
-			delete(channelKeyCacheNeedUpdate, id)
-		}
-		channelKeyCacheNeedUpdateLock.Unlock()
+	// 成功后清空 dirty set
+	channelKeyCacheNeedUpdateLock.Lock()
+	for _, id := range keyIDs {
+		delete(channelKeyCacheNeedUpdate, id)
 	}
+	channelKeyCacheNeedUpdateLock.Unlock()
 
-	return firstErr
+	return nil
 }
 
 func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model.Channel, error) {
@@ -276,6 +287,18 @@ func ChannelUpdate(req *model.ChannelUpdateRequest, ctx context.Context) (*model
 		if err := tx.Where("id IN ? AND channel_id = ?", req.KeysToDelete, req.ID).Delete(&model.ChannelKey{}).Error; err != nil {
 			tx.Rollback()
 			return nil, fmt.Errorf("failed to delete channel keys: %w", err)
+		}
+		// 联动删除 Codex 用量卡片（account 格式 codex:{channelID}:{keyID}）
+		for _, keyID := range req.KeysToDelete {
+			account := fmt.Sprintf("codex:%d:%d", req.ID, keyID)
+			if card, ok := UsageCardGetByAccount(account); ok {
+				if err := tx.Delete(&model.UsageCard{}, card.ID).Error; err != nil {
+					// 用量卡片删除失败不影响主流程，仅记录
+					log.Errorf("failed to delete usage card %d for key %d: %v", card.ID, keyID, err)
+				} else {
+					usageCardCache.Del(card.ID)
+				}
+			}
 		}
 	}
 
@@ -380,6 +403,20 @@ func ChannelDel(id int, ctx context.Context) error {
 	if err := tx.Where("channel_id = ?", id).Delete(&model.ChannelKey{}).Error; err != nil {
 		tx.Rollback()
 		return fmt.Errorf("failed to delete channel keys: %w", err)
+	}
+
+	// 联动删除该渠道所有 Codex 用量卡片（account 格式 codex:{channelID}:{keyID}）
+	for _, k := range ch.Keys {
+		if k.ID != 0 {
+			account := fmt.Sprintf("codex:%d:%d", id, k.ID)
+			if card, ok := UsageCardGetByAccount(account); ok {
+				if err := tx.Delete(&model.UsageCard{}, card.ID).Error; err != nil {
+					log.Errorf("failed to delete usage card %d for channel %d key %d: %v", card.ID, id, k.ID, err)
+				} else {
+					usageCardCache.Del(card.ID)
+				}
+			}
+		}
 	}
 
 	// 删除统计数据

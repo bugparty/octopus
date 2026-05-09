@@ -343,7 +343,12 @@ func (i *MessagesInbound) TransformRequest(ctx context.Context, body []byte) (*m
 				chatReq.ReasoningEffort = thinkingBudgetToReasoningEffort(*anthropicReq.Thinking.BudgetTokens)
 				chatReq.ReasoningBudget = anthropicReq.Thinking.BudgetTokens
 			} else {
-				log.Warnf("thinking type is 'enabled' but budget_tokens is nil, thinking will be ignored")
+				// budget_tokens is required when type=enabled, but some clients
+				// omit it. Since the client didn't specify a precise budget,
+				// downgrade to adaptive mode with effort=high — the model decides
+				// how much to think, and there's no risk of budget overflow.
+				chatReq.ReasoningEffort = EffortHigh
+				chatReq.AdaptiveThinking = true
 			}
 		case ThinkingTypeAdaptive:
 			effort := EffortHigh

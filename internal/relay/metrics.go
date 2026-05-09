@@ -20,6 +20,9 @@ type RelayMetrics struct {
 	RequestModel string
 	StartTime    time.Time
 
+	// 活跃请求追踪
+	activeRequestID int64
+
 	// 首 Token 时间
 	FirstTokenTime time.Time
 
@@ -30,19 +33,37 @@ type RelayMetrics struct {
 	// 统计指标
 	ActualModel string
 	Stats       model.StatsMetrics
+
+	// 客户端识别
+	UserAgent  string
+	ClientName string
 }
 
-func NewRelayMetrics(apiKeyID int, requestModel string, req *transformerModel.InternalLLMRequest) *RelayMetrics {
-	return &RelayMetrics{
+func NewRelayMetrics(apiKeyID int, requestModel string, req *transformerModel.InternalLLMRequest, userAgent string) *RelayMetrics {
+	m := &RelayMetrics{
 		APIKeyID:        apiKeyID,
 		RequestModel:    requestModel,
 		StartTime:       time.Now(),
 		InternalRequest: req,
+		UserAgent:       userAgent,
+		ClientName:      DetectClient(userAgent),
 	}
+	return m
 }
 
 func (m *RelayMetrics) SetFirstTokenTime(t time.Time) {
 	m.FirstTokenTime = t
+	if m.activeRequestID > 0 {
+		op.ActiveRequestUpdateStatus(m.activeRequestID, op.ActiveRequestStreaming)
+	}
+}
+
+func (m *RelayMetrics) SetActiveRequestID(id int64) {
+	m.activeRequestID = id
+}
+
+func (m *RelayMetrics) ActiveRequestID() int64 {
+	return m.activeRequestID
 }
 
 func (m *RelayMetrics) SetInternalResponse(resp *transformerModel.InternalLLMResponse, actualModel string) {
@@ -89,6 +110,7 @@ func (m *RelayMetrics) SaveEarlyFailure(err error) {
 	op.StatsAPIKeyUpdate(m.APIKeyID, globalStats)
 	if m.APIKeyID > 0 {
 		op.StatsAPIKeyDailyUpdate(uint(m.APIKeyID), globalStats)
+		op.StatsAPIKeyHourlyUpdate(uint(m.APIKeyID), globalStats)
 	}
 	op.StatsRealtimeRecord(0) // 早期失败无输出 Token
 	if m.RequestModel != "" {
@@ -130,6 +152,7 @@ func (m *RelayMetrics) Save(ctx context.Context, success bool, err error, attemp
 	op.StatsAPIKeyUpdate(m.APIKeyID, globalStats)
 	if m.APIKeyID > 0 {
 		op.StatsAPIKeyDailyUpdate(uint(m.APIKeyID), globalStats)
+		op.StatsAPIKeyHourlyUpdate(uint(m.APIKeyID), globalStats)
 	}
 	// 仅在有有效渠道时更新渠道统计（避免 channel=0 的无效记录）
 	// 渠道维度：Token/Cost/WaitTime 由 Save 统一记录，成功时记录 success，
@@ -220,6 +243,8 @@ func (m *RelayMetrics) saveLog(ctx context.Context, err error, duration time.Dur
 		UseTime:          int(duration.Milliseconds()),
 		Attempts:         attempts,
 		TotalAttempts:    len(attempts),
+		UserAgent:        m.UserAgent,
+		ClientName:       m.ClientName,
 	}
 
 	if apiKey, getErr := op.APIKeyGet(m.APIKeyID, context.Background()); getErr == nil {

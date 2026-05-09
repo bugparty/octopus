@@ -3,8 +3,8 @@
 import { Activity } from './activity';
 import { Total } from './total';
 import { StatsChart } from './chart';
-import { KeyUsage } from './KeyUsage';
 import { Rank } from './rank';
+import { UsageCards } from './usage-cards';
 import { PageWrapper } from '@/components/common/PageWrapper';
 
 export function Home() {
@@ -13,8 +13,8 @@ export function Home() {
             <Total />
             <Activity />
             <StatsChart />
-            <KeyUsage />
             <Rank />
+            <UsageCards />
         </PageWrapper>
     );
 }
