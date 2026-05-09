@@ -1,9 +1,9 @@
 services:
   octopus:
-    image: chruxc/octopus
+    image: octopus-local:smart
     ports:
-       - '8080:8080'
+       - '192.168.0.218:18080:8080'
     volumes:      
-       - '/path/to/data:/app/data'
+       - './data:/app/data'
     container_name: octopus
     restart: unless-stopped
