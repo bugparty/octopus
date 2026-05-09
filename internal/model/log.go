@@ -12,6 +12,7 @@ const (
 
 // ChannelAttempt 记录单次渠道尝试的决策和结果
 type ChannelAttempt struct {
+	GroupItemID      int           `json:"group_item_id,omitempty"`
 	ChannelID        int           `json:"channel_id"`
 	ChannelKeyID     int           `json:"channel_key_id,omitempty"`
 	ChannelName      string        `json:"channel_name"`

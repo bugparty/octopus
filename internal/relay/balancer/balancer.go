@@ -27,6 +27,8 @@ func GetBalancer(mode model.GroupMode) Balancer {
 		return &Failover{}
 	case model.GroupModeWeighted:
 		return &Weighted{}
+	case model.GroupModeSmart:
+		return &Smart{}
 	default:
 		return &RoundRobin{}
 	}
@@ -138,6 +140,96 @@ func (b *Weighted) Candidates(_ int, items []model.GroupItem) []model.GroupItem 
 	return result
 }
 
+// Smart 智能调度：每 20 次请求中 19 次走近期有效 TPS 最高的渠道，1 次探索其他渠道。
+type Smart struct{}
+
+func (b *Smart) Candidates(groupID int, items []model.GroupItem) []model.GroupItem {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		result := make([]model.GroupItem, 1)
+		copy(result, items)
+		return result
+	}
+
+	type scoredItem struct {
+		item  model.GroupItem
+		stat  throughputStat
+		known bool
+	}
+
+	scored := make([]scoredItem, n)
+	knownCount := 0
+	for i, item := range items {
+		stat, ok := getThroughputStat(item.ID, item.ChannelID, item.ModelName)
+		if ok {
+			knownCount++
+		}
+		scored[i] = scoredItem{
+			item:  item,
+			stat:  stat,
+			known: ok,
+		}
+	}
+
+	// 冷启动阶段没有任何有效 TPS 样本，先轮询采样，避免随机长期偏向某个渠道。
+	if knownCount == 0 {
+		return (&RoundRobin{}).Candidates(groupID, items)
+	}
+
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].known != scored[j].known {
+			return scored[i].known
+		}
+		if scored[i].known {
+			iReady := scored[i].stat.Samples >= smartMinSamplesToWin
+			jReady := scored[j].stat.Samples >= smartMinSamplesToWin
+			if iReady != jReady {
+				return iReady
+			}
+		}
+		if scored[i].known && scored[i].stat.TPS != scored[j].stat.TPS {
+			return scored[i].stat.TPS > scored[j].stat.TPS
+		}
+		return groupItemLess(scored[i].item, scored[j].item)
+	})
+
+	result := make([]model.GroupItem, n)
+	for i := range scored {
+		result[i] = scored[i].item
+	}
+
+	if shouldSmartExplore(groupID) {
+		exploreIdx := -1
+		for i := 1; i < len(scored); i++ {
+			if scored[i].known {
+				continue
+			}
+			if exploreIdx == -1 || groupItemLess(scored[i].item, scored[exploreIdx].item) {
+				exploreIdx = i
+			}
+		}
+		if exploreIdx == -1 {
+			for i := 1; i < len(scored); i++ {
+				if exploreIdx == -1 ||
+					scored[i].stat.LastUpdated.Before(scored[exploreIdx].stat.LastUpdated) ||
+					(scored[i].stat.LastUpdated.Equal(scored[exploreIdx].stat.LastUpdated) &&
+						groupItemLess(scored[i].item, scored[exploreIdx].item)) {
+					exploreIdx = i
+				}
+			}
+		}
+
+		exploreItem := result[exploreIdx]
+		copy(result[1:exploreIdx+1], result[0:exploreIdx])
+		result[0] = exploreItem
+	}
+
+	return result
+}
+
 func sortByPriority(items []model.GroupItem) []model.GroupItem {
 	sorted := make([]model.GroupItem, len(items))
 	copy(sorted, items)
@@ -145,4 +237,14 @@ func sortByPriority(items []model.GroupItem) []model.GroupItem {
 		return sorted[i].Priority < sorted[j].Priority
 	})
 	return sorted
+}
+
+func groupItemLess(a, b model.GroupItem) bool {
+	if a.Priority != b.Priority {
+		return a.Priority < b.Priority
+	}
+	if a.ChannelID != b.ChannelID {
+		return a.ChannelID < b.ChannelID
+	}
+	return a.ModelName < b.ModelName
 }

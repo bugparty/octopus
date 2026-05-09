@@ -10,6 +10,7 @@ import (
 	"github.com/bestruirui/octopus/internal/model"
 	"github.com/bestruirui/octopus/internal/op"
 	"github.com/bestruirui/octopus/internal/price"
+	"github.com/bestruirui/octopus/internal/relay/balancer"
 	transformerModel "github.com/bestruirui/octopus/internal/transformer/model"
 	"github.com/bestruirui/octopus/internal/utils/log"
 )
@@ -80,8 +81,8 @@ func (m *RelayMetrics) SetInternalResponse(resp *transformerModel.InternalLLMRes
 func (m *RelayMetrics) SaveEarlyFailure(err error) {
 	duration := time.Since(m.StartTime)
 	globalStats := model.StatsMetrics{
-		WaitTime:       duration.Milliseconds(),
-		RequestFailed:  1,
+		WaitTime:      duration.Milliseconds(),
+		RequestFailed: 1,
 	}
 	op.StatsTotalUpdate(globalStats)
 	op.StatsHourlyUpdate(globalStats)
@@ -124,6 +125,11 @@ func (m *RelayMetrics) Save(ctx context.Context, success bool, err error, attemp
 	}
 
 	channelID, channelName := finalChannel(attempts)
+	successAttempt := finalSuccessAttempt(attempts)
+	modelName := m.ActualModel
+	if modelName == "" {
+		modelName = m.RequestModel
+	}
 	op.StatsTotalUpdate(globalStats)
 	op.StatsHourlyUpdate(globalStats)
 	op.StatsDailyUpdate(context.Background(), globalStats)
@@ -149,16 +155,23 @@ func (m *RelayMetrics) Save(ctx context.Context, success bool, err error, attemp
 		op.StatsChannelUpdate(channelID, channelStats)
 	}
 	// 更新模型统计（使用实际模型名，fallback 到请求模型名）
-	modelName := m.ActualModel
-	if modelName == "" {
-		modelName = m.RequestModel
-	}
 	if modelName != "" {
 		op.StatsModelUpdate(modelName, globalStats)
 	}
 
 	// 实时监控计数
 	op.StatsRealtimeRecord(m.Stats.OutputToken)
+	if success && channelID > 0 {
+		groupItemID := 0
+		throughputModel := modelName
+		if successAttempt != nil {
+			groupItemID = successAttempt.GroupItemID
+			if successAttempt.ModelName != "" {
+				throughputModel = successAttempt.ModelName
+			}
+		}
+		balancer.RecordThroughput(groupItemID, channelID, throughputModel, m.Stats.OutputToken, duration.Milliseconds())
+	}
 
 	log.Infof("relay complete: model=%s, channel=%d(%s), success=%t, duration=%dms, input_token=%d, output_token=%d, input_cost=%f, output_cost=%f, total_cost=%f, attempts=%d",
 		m.RequestModel, channelID, channelName, success, duration.Milliseconds(),
@@ -167,6 +180,15 @@ func (m *RelayMetrics) Save(ctx context.Context, success bool, err error, attemp
 		len(attempts))
 
 	m.saveLog(context.Background(), err, duration, attempts, channelID, channelName)
+}
+
+func finalSuccessAttempt(attempts []model.ChannelAttempt) *model.ChannelAttempt {
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if attempts[i].Status == model.AttemptSuccess {
+			return &attempts[i]
+		}
+	}
+	return nil
 }
 
 func finalChannel(attempts []model.ChannelAttempt) (int, string) {

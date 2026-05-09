@@ -27,7 +27,9 @@ func NewIterator(group model.Group, apiKeyID int, requestModel string) *Iterator
 	candidates := b.Candidates(group.ID, group.Items)
 
 	stickyIdx := -1
-	if group.SessionKeepTime > 0 {
+	// Smart 模式必须按固定配额探索；会话保持会把候选重新固定到上次通道，
+	// 使探索请求被吞掉，因此智能策略不应用 sticky 重排。
+	if group.Mode != model.GroupModeSmart && group.SessionKeepTime > 0 {
 		stickyTTL := time.Duration(group.SessionKeepTime) * time.Second
 		if sticky := GetSticky(apiKeyID, requestModel, stickyTTL); sticky != nil {
 			for i, item := range candidates {
@@ -82,11 +84,13 @@ func (it *Iterator) Index() int {
 // Skip 记录当前通道被跳过（通道禁用、无Key、类型不兼容等）
 func (it *Iterator) Skip(channelID, channelKeyID int, channelName, msg string) {
 	it.count++
+	item := it.candidates[it.index]
 	it.attempts = append(it.attempts, model.ChannelAttempt{
+		GroupItemID:  item.ID,
 		ChannelID:    channelID,
 		ChannelKeyID: channelKeyID,
 		ChannelName:  channelName,
-		ModelName:    it.candidates[it.index].ModelName,
+		ModelName:    item.ModelName,
 		AttemptNum:   it.count,
 		Status:       model.AttemptSkipped,
 		Sticky:       it.IsSticky(),
@@ -96,7 +100,8 @@ func (it *Iterator) Skip(channelID, channelKeyID int, channelName, msg string) {
 
 // SkipCircuitBreak 检查熔断状态，若已熔断自动记录（含剩余冷却时间）并返回 true
 func (it *Iterator) SkipCircuitBreak(channelID, channelKeyID int, channelName string) bool {
-	modelName := it.candidates[it.index].ModelName
+	item := it.candidates[it.index]
+	modelName := item.ModelName
 	tripped, remaining := IsTripped(channelID, channelKeyID, modelName)
 	if !tripped {
 		return false
@@ -107,6 +112,7 @@ func (it *Iterator) SkipCircuitBreak(channelID, channelKeyID int, channelName st
 	}
 	it.count++
 	it.attempts = append(it.attempts, model.ChannelAttempt{
+		GroupItemID:  item.ID,
 		ChannelID:    channelID,
 		ChannelKeyID: channelKeyID,
 		ChannelName:  channelName,
@@ -122,13 +128,15 @@ func (it *Iterator) SkipCircuitBreak(channelID, channelKeyID int, channelName st
 // StartAttempt 开始一次真实转发尝试，返回 Span 用于记录结果
 func (it *Iterator) StartAttempt(channelID, channelKeyID int, channelName, channelKeyRemark string) *AttemptSpan {
 	it.count++
+	item := it.candidates[it.index]
 	return &AttemptSpan{
 		attempt: model.ChannelAttempt{
+			GroupItemID:      item.ID,
 			ChannelID:        channelID,
 			ChannelKeyID:     channelKeyID,
 			ChannelName:      channelName,
 			ChannelKeyRemark: channelKeyRemark,
-			ModelName:        it.candidates[it.index].ModelName,
+			ModelName:        item.ModelName,
 			AttemptNum:       it.count,
 			Sticky:           it.IsSticky(),
 		},

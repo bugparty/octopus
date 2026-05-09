@@ -137,6 +137,181 @@ func TestWeighted_ZeroWeightFallback(t *testing.T) {
 }
 
 // ============================================================================
+// Smart 测试
+// ============================================================================
+
+func TestSmart_ColdStartFallsBackToRoundRobin(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ChannelID: 1, ModelName: "gpt-4"},
+		{ChannelID: 2, ModelName: "gpt-4"},
+	}
+
+	smart := &Smart{}
+	first := smart.Candidates(900, items)[0].ChannelID
+	second := smart.Candidates(900, items)[0].ChannelID
+
+	if first == second {
+		t.Fatalf("cold start should rotate candidates, got %d then %d", first, second)
+	}
+}
+
+func TestSmart_ExploitsFastestTPS(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ChannelID: 1, ModelName: "gpt-4"},
+		{ChannelID: 2, ModelName: "gpt-4"},
+		{ChannelID: 3, ModelName: "gpt-4"},
+	}
+
+	RecordThroughput(0, 1, "gpt-4", 50, 1000)  // 50 tok/s
+	RecordThroughput(0, 2, "gpt-4", 120, 1000) // 120 tok/s
+	RecordThroughput(0, 3, "gpt-4", 80, 1000)  // 80 tok/s
+
+	candidates := (&Smart{}).Candidates(901, items)
+	if got := candidates[0].ChannelID; got != 2 {
+		t.Fatalf("smart should choose fastest channel first, got %d", got)
+	}
+}
+
+func TestSmart_ExploresNonFastestCandidate(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ChannelID: 1, ModelName: "gpt-4"},
+		{ChannelID: 2, ModelName: "gpt-4"},
+		{ChannelID: 3, ModelName: "gpt-4"},
+	}
+
+	RecordThroughput(0, 1, "gpt-4", 200, 1000)
+	RecordThroughput(0, 2, "gpt-4", 50, 1000)
+	RecordThroughput(0, 3, "gpt-4", 25, 1000)
+
+	smart := &Smart{}
+	for i := 0; i < int(smartExploreEvery)-1; i++ {
+		candidates := smart.Candidates(902, items)
+		if got := candidates[0].ChannelID; got != 1 {
+			t.Fatalf("request %d should exploit fastest channel 1, got %d", i+1, got)
+		}
+	}
+
+	candidates := smart.Candidates(902, items)
+	if got := candidates[0].ChannelID; got == 1 {
+		t.Fatalf("20th request should explore a non-fastest channel, got %d", got)
+	}
+}
+
+func TestSmart_SwitchesAfterExplorerBecomesFaster(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ChannelID: 1, ModelName: "gpt-4"},
+		{ChannelID: 2, ModelName: "gpt-4"},
+	}
+
+	RecordThroughput(0, 1, "gpt-4", 100, 1000) // 100 tok/s
+	RecordThroughput(0, 1, "gpt-4", 100, 1000) // stable incumbent
+	RecordThroughput(0, 2, "gpt-4", 20, 1000)  // 20 tok/s
+
+	candidates := (&Smart{}).Candidates(903, items)
+	if got := candidates[0].ChannelID; got != 1 {
+		t.Fatalf("expected channel 1 before faster exploration sample, got %d", got)
+	}
+
+	RecordThroughput(0, 2, "gpt-4", 400, 1000) // EWMA crosses channel 1
+
+	candidates = (&Smart{}).Candidates(903, items)
+	if got := candidates[0].ChannelID; got != 2 {
+		t.Fatalf("expected channel 2 after faster exploration sample, got %d", got)
+	}
+}
+
+func TestSmart_OneSampleCandidateCannotDethroneStableBest(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ID: 10, ChannelID: 1, ModelName: "glm-5"},
+		{ID: 20, ChannelID: 2, ModelName: "GLM-5"},
+	}
+
+	RecordThroughput(20, 2, "GLM-5", 100, 2000) // 50 effective tok/s
+	RecordThroughput(20, 2, "GLM-5", 100, 2000) // stable incumbent
+	RecordThroughput(10, 1, "glm-5", 200, 1000) // faster, but only one sample
+
+	candidates := (&Smart{}).Candidates(905, items)
+	if got := candidates[0].ChannelID; got != 2 {
+		t.Fatalf("one-sample candidate should not dethrone stable best, got %d", got)
+	}
+
+	RecordThroughput(10, 1, "glm-5", 200, 1000)
+
+	candidates = (&Smart{}).Candidates(905, items)
+	if got := candidates[0].ChannelID; got != 1 {
+		t.Fatalf("candidate should win after enough faster samples, got %d", got)
+	}
+}
+
+func TestSmart_IgnoresTinyOutputSamples(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ID: 10, ChannelID: 1, ModelName: "glm-5"},
+		{ID: 20, ChannelID: 2, ModelName: "GLM-5"},
+	}
+
+	RecordThroughput(20, 2, "GLM-5", 100, 2000)
+	RecordThroughput(20, 2, "GLM-5", 100, 2000)
+	RecordThroughput(10, 1, "glm-5", 1, 1)
+
+	candidates := (&Smart{}).Candidates(906, items)
+	if got := candidates[0].ChannelID; got != 2 {
+		t.Fatalf("tiny output sample should be ignored, got %d", got)
+	}
+}
+
+func TestSmart_UsesGroupItemIDAsStableKey(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ID: 10, ChannelID: 1, ModelName: "GLM-5"},
+		{ID: 20, ChannelID: 2, ModelName: "GLM-5"},
+	}
+
+	RecordThroughput(10, 1, "glm-5", 200, 1000)
+	RecordThroughput(20, 2, "GLM-5", 50, 1000)
+
+	candidates := (&Smart{}).Candidates(907, items)
+	if got := candidates[0].ChannelID; got != 1 {
+		t.Fatalf("group item id should match despite model name normalization, got %d", got)
+	}
+}
+
+func TestSmart_ExploresUnknownCandidateFirst(t *testing.T) {
+	resetThroughputStatsForTest()
+
+	items := []model.GroupItem{
+		{ChannelID: 1, ModelName: "gpt-4"},
+		{ChannelID: 2, ModelName: "gpt-4"},
+		{ChannelID: 3, ModelName: "gpt-4"},
+	}
+
+	RecordThroughput(0, 1, "gpt-4", 200, 1000)
+	RecordThroughput(0, 2, "gpt-4", 100, 1000)
+
+	smart := &Smart{}
+	for i := 0; i < int(smartExploreEvery)-1; i++ {
+		smart.Candidates(904, items)
+	}
+
+	candidates := smart.Candidates(904, items)
+	if got := candidates[0].ChannelID; got != 3 {
+		t.Fatalf("exploration should try unknown channel 3 first, got %d", got)
+	}
+}
+
+// ============================================================================
 // Iterator 测试
 // ============================================================================
 
@@ -180,8 +355,8 @@ func TestIterator_StickyMatchesModelName(t *testing.T) {
 		Mode:            model.GroupModeFailover,
 		SessionKeepTime: 300,
 		Items: []model.GroupItem{
-			{ChannelID: 5, ModelName: "gpt-4"},   // 第一个同渠道项
-			{ChannelID: 5, ModelName: "gpt-4o"},  // 第二个同渠道项
+			{ChannelID: 5, ModelName: "gpt-4"},  // 第一个同渠道项
+			{ChannelID: 5, ModelName: "gpt-4o"}, // 第二个同渠道项
 			{ChannelID: 3, ModelName: "gpt-4"},
 		},
 	}
@@ -224,6 +399,39 @@ func TestIterator_StickyNotFound_Ignored(t *testing.T) {
 	first := iter.Item()
 	if first.ChannelID != 1 {
 		t.Errorf("non-matching sticky should be ignored, expected channel 1, got %d", first.ChannelID)
+	}
+
+	globalSession.Delete("1:gpt-4")
+}
+
+func TestIterator_SmartIgnoresSticky(t *testing.T) {
+	resetThroughputStatsForTest()
+	SetSticky(1, "gpt-4", 2, 200, "gpt-4")
+
+	group := model.Group{
+		ID:              1,
+		Mode:            model.GroupModeSmart,
+		SessionKeepTime: 300,
+		Items: []model.GroupItem{
+			{ChannelID: 1, ModelName: "gpt-4"},
+			{ChannelID: 2, ModelName: "gpt-4"},
+		},
+	}
+
+	RecordThroughput(0, 1, "gpt-4", 200, 1000)
+	RecordThroughput(0, 2, "gpt-4", 50, 1000)
+
+	iter := NewIterator(group, 1, "gpt-4")
+
+	if !iter.Next() {
+		t.Fatal("expected at least one candidate")
+	}
+	first := iter.Item()
+	if first.ChannelID != 1 {
+		t.Fatalf("smart should ignore sticky and keep fastest channel first, got %d", first.ChannelID)
+	}
+	if iter.IsSticky() {
+		t.Fatal("smart mode should not mark candidates as sticky")
 	}
 
 	globalSession.Delete("1:gpt-4")
