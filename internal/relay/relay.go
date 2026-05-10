@@ -298,9 +298,10 @@ func (ra *relayAttempt) forward() (int, error) {
 	ctx := ra.c.Request.Context()
 
 	// 构建出站请求
+	internalRequest := requestForOutboundAttempt(ra.internalRequest, ra.channel.GetBaseUrl())
 	outboundRequest, err := ra.outAdapter.TransformRequest(
 		ctx,
-		ra.internalRequest,
+		internalRequest,
 		ra.channel.GetBaseUrl(),
 		ra.usedKey.ChannelKey,
 	)

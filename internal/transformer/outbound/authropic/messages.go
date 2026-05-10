@@ -56,12 +56,10 @@ func (o *MessageOutbound) TransformRequest(ctx context.Context, request *model.I
 	req.Header.Set("Anthropic-Version", "2023-06-01")
 	req.Header.Set("X-API-Key", key)
 
-	// Parse and set URL
 	parsedUrl, err := url.Parse(strings.TrimSuffix(baseUrl, "/"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse base url: %w", err)
 	}
-
 	parsedUrl.Path = parsedUrl.Path + "/messages"
 	// Pass through the original query parameters exactly as-is
 	if request.Query != nil {
@@ -274,7 +272,7 @@ func (o *MessageOutbound) TransformStream(ctx context.Context, eventData []byte)
 
 	case "error":
 		var errResp struct {
-			Type  string                          `json:"type"`
+			Type  string                     `json:"type"`
 			Error anthropicModel.ErrorDetail `json:"error"`
 		}
 		if err := json.Unmarshal(eventData, &errResp); err == nil && errResp.Error.Message != "" {
