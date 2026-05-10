@@ -7,6 +7,34 @@ import (
 	"github.com/bestruirui/octopus/internal/transformer/model"
 )
 
+func TestTransformRequest_SetsAnthropicAndBearerAuthHeaders(t *testing.T) {
+	o := &MessageOutbound{}
+	userText := "hello"
+	maxTokens := int64(64)
+	req, err := o.TransformRequest(context.Background(), &model.InternalLLMRequest{
+		Model:     "claude-test",
+		MaxTokens: &maxTokens,
+		Messages: []model.Message{
+			{
+				Role: "user",
+				Content: model.MessageContent{
+					Content: &userText,
+				},
+			},
+		},
+	}, "https://proxy.example/anthropic/v1", "test-key")
+	if err != nil {
+		t.Fatalf("TransformRequest() error = %v", err)
+	}
+
+	if got := req.Header.Get("X-API-Key"); got != "test-key" {
+		t.Fatalf("X-API-Key = %q, want test-key", got)
+	}
+	if got := req.Header.Get("Authorization"); got != "Bearer test-key" {
+		t.Fatalf("Authorization = %q, want Bearer test-key", got)
+	}
+}
+
 func TestTransformStream_ErrorEvent(t *testing.T) {
 	o := &MessageOutbound{}
 
