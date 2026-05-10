@@ -312,6 +312,7 @@ func (ra *relayAttempt) forward() (int, error) {
 
 	// 复制请求头
 	ra.copyHeaders(outboundRequest)
+	ra.logDebugHeaders(outboundRequest)
 
 	// 发送请求
 	response, err := ra.sendRequest(outboundRequest)

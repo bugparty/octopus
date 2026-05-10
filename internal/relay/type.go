@@ -40,6 +40,7 @@ var hopByHopHeaders = map[string]bool{
 	"upgrade":             true,
 	"content-length":      true,
 	"host":                true,
+	"accept":              true,
 	"accept-encoding":     true,
 	"x-forwarded-for":     true,
 	"x-forwarded-host":    true,
